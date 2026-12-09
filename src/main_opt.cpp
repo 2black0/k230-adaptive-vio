@@ -1787,6 +1787,18 @@ static std::vector<GIFT::Feature> adaptiveDynamicRejection(const std::vector<GIF
 /** Percentile (linear interpolation, nearest-rank fallback for tiny inputs) of a
  * small rolling window. Called at most once per camera frame on windows of a
  * few dozen entries, so an O(n log n) copy-sort per call is negligible. */
+static inline uint64_t readCycleCounter() {
+#if defined(__riscv)
+    uint64_t c = 0;
+    asm volatile("rdcycle %0" : "=r"(c));
+    return c;
+#else
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+#endif
+}
+
 static double percentileOf(const std::deque<int>& window, double p) {
     if (window.empty()) return 0.0;
     std::vector<int> sorted(window.begin(), window.end());
@@ -2197,6 +2209,21 @@ int main(int argc, char const* argv[]) {
               "self-calibrated starvation floor.")
         .default_value(40.0)
         .scan<'g', double>();
+    program.add_argument("--adaptiveBudgetZeroAsShortfall")
+        .help("Starvation-guard mode: treat frames with u_k = 0 (update_applied == false) as a shortfall.")
+        .default_value(false)
+        .implicit_value(true);
+    program.add_argument("--adaptiveBudgetFloorMin")
+        .help("Lower clamp on the self-calibrated threshold tau_k.")
+        .default_value(1)
+        .scan<'i', int>();
+    program.add_argument("--adaptiveBudgetFloorMax")
+        .help("Upper clamp on the self-calibrated threshold tau_k.")
+        .default_value(1000000)
+        .scan<'i', int>();
+    program.add_argument("--adaptiveBudgetFeedbackSource")
+        .help("Feedback signal for starvation-guard controller: 'accepted' (n_meas_used) or 'tracked' (tracked pool size).")
+        .default_value(std::string("accepted"));
     program.add_argument("--adaptiveBudgetAutoHold")
         .help("Starvation-guard mode only: grow the effective hold time above "
               "--adaptiveBudgetHold when the policy has been switching state frequently "
@@ -2557,6 +2584,11 @@ int main(int argc, char const* argv[]) {
     const bool   abAutoFloor    = program.get<bool>("--adaptiveBudgetAutoFloor");
     const int    abAutoFloorWin = std::max(2, program.get<int>("--adaptiveBudgetAutoFloorWindow"));
     const double abAutoFloorPct = std::min(100.0, std::max(0.0, program.get<double>("--adaptiveBudgetAutoFloorPercentile")));
+    const bool   abZeroAsShortfall = program.get<bool>("--adaptiveBudgetZeroAsShortfall");
+    const int    abFloorMin     = std::max(1, program.get<int>("--adaptiveBudgetFloorMin"));
+    const int    abFloorMax     = std::max(abFloorMin, program.get<int>("--adaptiveBudgetFloorMax"));
+    const std::string abFeedbackSource = program.get<std::string>("--adaptiveBudgetFeedbackSource");
+    const bool   abUseTrackedFeedback = (abFeedbackSource == "tracked");
     std::deque<int> abFloorHistory;
 
     // Self-damping hysteresis (internal-calibration principle, part 2): grow
@@ -2841,7 +2873,9 @@ int main(int argc, char const* argv[]) {
                      "sensor_info_min,sensor_info_max,motion_info_rank,motion_info_min,"
                      "innovation_rms,innovation_cov_trace,nis,"
                      "trace_sigma_att,trace_sigma_pos,trace_sigma_vel,trace_sigma_bias,trace_sigma_sensor,"
-                     "rank_recovery,feature_dist_applied,max_features_applied,rank_ema\n";
+                     "rank_recovery,feature_dist_applied,max_features_applied,rank_ema,"
+                     "tracked_pool_size,tracked_before_ransac,ransac_bypassed,"
+                     "track_len_mean,track_len_median,effective_floor,ctrl_cycles\n";
     }
 
     /* One row naming every setting this run used. The sweeps and ablations are
@@ -3212,33 +3246,39 @@ int main(int argc, char const* argv[]) {
                         << propMasks.srcFrozen() << "," << propMasks.packetsDropped() << ","
                         << propMasks.ttlExpiries() << "," << propMasks.padMean() << "\n";
             }
-            if (filterLog.is_open()) {
-                const EqfDiagnostics& d = eqfDiagnostics;
-                filterLog << visionDataCounter << "," << std::setprecision(17) << measData.stamp
-                          << std::setprecision(9) << "," << d.integrated << "," << d.applied << ","
-                          << d.choleskyOk << "," << d.nMeasIn << "," << d.nMeasUsed << "," << d.nOutliers
-                          << "," << d.nLandmarks << "," << d.measDim << "," << d.sensorRank << ","
-                          << d.sensorCond << "," << d.sensorSigmaMin << "," << d.sensorSigmaMax << ","
-                          << d.motionRank << "," << d.motionInfoMin << ","
-                          << d.innovationRms << "," << d.innovationCovTrace << "," << d.nis << ","
-                          << d.traceSigmaAtt << "," << d.traceSigmaPos << "," << d.traceSigmaVel << ","
-                     << d.traceSigmaBias << "," << d.traceSigmaSensor << "," << d.rankRecovery << ","
-                     << featureTracker.settings.featureDist << ","
-                     << featureTracker.settings.maxFeatures << ","
-                     << (abRankEma < 0.0 ? 0.0 : abRankEma) << "\n";
+            const double appliedFeatureDist = featureTracker.settings.featureDist;
+            const size_t appliedMaxFeatures = featureTracker.settings.maxFeatures;
+            const int trackedPoolSize = static_cast<int>(measData.camCoordinates.size());
+            const int trackedBeforeRansac = featureTracker.lastTrackedCount;
+            const int ransacBypassed = featureTracker.lastRansacBypassed ? 1 : 0;
+            double trackLenMean = 0.0;
+            double trackLenMedian = 0.0;
+            {
+                const auto curFeats = featureTracker.outputFeatures();
+                if (!curFeats.empty()) {
+                    std::vector<int> lens;
+                    lens.reserve(curFeats.size());
+                    long long sumLen = 0;
+                    for (const auto& f : curFeats) {
+                        lens.push_back(f.lifetime);
+                        sumLen += f.lifetime;
+                    }
+                    trackLenMean = static_cast<double>(sumLen) / static_cast<double>(lens.size());
+                    std::sort(lens.begin(), lens.end());
+                    const size_t mid = lens.size() / 2;
+                    trackLenMedian = (lens.size() % 2 == 1)
+                        ? static_cast<double>(lens[mid])
+                        : 0.5 * static_cast<double>(lens[mid - 1] + lens[mid]);
+                }
             }
+            int loggedEffectiveFloor = abMeasFloor;
+            uint64_t loggedCtrlCycles = 0;
 
             if (!budgetSchedule.empty())
                 featureTracker.settings.maxFeatures = budgetSchedule[visionDataCounter % budgetSchedule.size()];
 
-            // Mechanism N1: pick the spacing for the NEXT frame. Deliberately
-            // after the log row, so feature_dist_applied there is the spacing
-            // this frame actually ran with.
+            // Mechanism N1: pick the spacing for the NEXT frame.
             if (adaptiveBudgetSv && abAutoCeiling && abProbeFramesLeft > 0) {
-                // Mid-probe: this frame's n_meas_used was measured with the
-                // cap lifted, so it is a clean (uncapped) reading of what the
-                // scene can actually support -- not something the ordinary
-                // floor/hold decision below is allowed to see or act on.
                 if (eqfDiagnostics.applied)
                     abProbeMaxObserved = std::max(abProbeMaxObserved, static_cast<int>(eqfDiagnostics.nMeasUsed));
                 --abProbeFramesLeft;
@@ -3248,14 +3288,6 @@ int main(int argc, char const* argv[]) {
                     if (abProbeHistory.size() >= 2) {
                         abMaxHighDynamic = std::max(abMaxLow, static_cast<int>(std::lround(
                             percentileOf(abProbeHistory, abProbePercentile))));
-                        // The occasional high->low swing is itself destabilising
-                        // if it is too large, regardless of how rarely it fires
-                        // (a single 36->3 drop was enough to diverge
-                        // MH_02_easy even though --adaptiveBudgetAutoHold's
-                        // switch-rate view never saw it as flapping). Scale
-                        // the low end with the calibrated ceiling so the swing
-                        // stays proportionally the same size the fixed
-                        // maxLow=3/maxHigh=7 pairing was tuned around.
                         if (abLowFraction >= 0.0)
                             abMaxLowDynamic = std::max(1, static_cast<int>(std::lround(
                                 abLowFraction * abMaxHighDynamic)));
@@ -3265,32 +3297,26 @@ int main(int argc, char const* argv[]) {
                     featureTracker.settings.maxFeatures = static_cast<size_t>(abYamlMaxFeatures);
                 }
             } else if (adaptiveBudgetSv) {
+                const uint64_t ctrlStartCycles = readCycleCounter();
                 const int ceilingNow = abAutoCeiling ? abMaxHighDynamic : abMaxHigh;
                 const int floorLowNow = (abAutoCeiling && abLowFraction >= 0.0) ? abMaxLowDynamic : abMaxLow;
 
-                // Self-calibrating floor: judge this frame's n_meas_used
-                // against a percentile of its OWN recent history (accumulated
-                // before this frame is added to it), not a hand-picked
-                // absolute count. Falls back to the fixed --adaptiveBudgetMeasFloor
-                // until the window has enough samples to be meaningful.
                 int effectiveFloor = abMeasFloor;
                 if (abAutoFloor && static_cast<int>(abFloorHistory.size()) >= abAutoFloorWin / 2)
-                    effectiveFloor = std::max(1, static_cast<int>(std::lround(
-                        percentileOf(abFloorHistory, abAutoFloorPct))));
+                    effectiveFloor = static_cast<int>(std::lround(
+                        percentileOf(abFloorHistory, abAutoFloorPct)));
+                effectiveFloor = std::max(abFloorMin, std::min(abFloorMax, effectiveFloor));
+                loggedEffectiveFloor = effectiveFloor;
 
-                // Asymmetric on purpose. Falling below the floor re-enables
-                // detection immediately: the frame after a collapse is the one
-                // where a late reaction is unrecoverable. Climbing back to the
-                // aggressive setting waits for `hold` healthy frames, so a
-                // single lucky frame during a recovery does not re-arm it.
-                const bool starving = eqfDiagnostics.applied &&
-                    static_cast<int>(eqfDiagnostics.nMeasUsed) < effectiveFloor;
+                const int feedbackVal = abUseTrackedFeedback
+                    ? trackedPoolSize
+                    : static_cast<int>(eqfDiagnostics.nMeasUsed);
+                const bool feedbackValid = abUseTrackedFeedback ? true : eqfDiagnostics.applied;
 
-                // Self-damping hold: widen the effective hold when the policy
-                // has itself been flapping recently (high switch-rate over
-                // abSwitchHistory), so a sequence caught oscillating gets more
-                // hysteresis exactly when it needs it, while a sequence that
-                // never flaps keeps the short, responsive base hold.
+                const bool starving = feedbackValid
+                    ? (feedbackVal < effectiveFloor)
+                    : abZeroAsShortfall;
+
                 int effectiveHold = abHold;
                 if (abAutoHold && !abSwitchHistory.empty() &&
                     (!abAutoHoldWarmup || static_cast<int>(abSwitchHistory.size()) >= abAutoHoldWin / 2)) {
@@ -3317,8 +3343,8 @@ int main(int argc, char const* argv[]) {
                 }
                 if (switched) ++abSwitches;
 
-                if (eqfDiagnostics.applied) {
-                    abFloorHistory.push_back(static_cast<int>(eqfDiagnostics.nMeasUsed));
+                if (feedbackValid) {
+                    abFloorHistory.push_back(feedbackVal);
                     if (static_cast<int>(abFloorHistory.size()) > abAutoFloorWin) abFloorHistory.pop_front();
                 }
                 if (abAutoHold) {
@@ -3326,9 +3352,6 @@ int main(int argc, char const* argv[]) {
                     if (static_cast<int>(abSwitchHistory.size()) > abAutoHoldWin) abSwitchHistory.pop_front();
                 }
 
-                // Decide whether the NEXT frame starts a new ceiling probe.
-                // This deliberately overrides whatever budget was just picked
-                // above -- the probe takes priority for that one frame.
                 if (abAutoCeiling) {
                     if (++abProbeFrameCounter >= abProbePeriod) {
                         abProbeFrameCounter = 0;
@@ -3337,6 +3360,7 @@ int main(int argc, char const* argv[]) {
                         featureTracker.settings.maxFeatures = static_cast<size_t>(abYamlMaxFeatures);
                     }
                 }
+                loggedCtrlCycles = readCycleCounter() - ctrlStartCycles;
             } else if (adaptiveBudget) {
                 const bool wantDense = (abRankEma >= abRankLow && abRankEma < abRankHigh);
                 if (wantDense != abDense && abFramesSinceSwitch >= abHold) {
@@ -3361,6 +3385,25 @@ int main(int argc, char const* argv[]) {
                 } else {
                     ++abFramesSinceSwitch;
                 }
+            }
+
+            if (filterLog.is_open()) {
+                const EqfDiagnostics& d = eqfDiagnostics;
+                filterLog << visionDataCounter << "," << std::setprecision(17) << measData.stamp
+                          << std::setprecision(9) << "," << d.integrated << "," << d.applied << ","
+                          << d.choleskyOk << "," << d.nMeasIn << "," << d.nMeasUsed << "," << d.nOutliers
+                          << "," << d.nLandmarks << "," << d.measDim << "," << d.sensorRank << ","
+                          << d.sensorCond << "," << d.sensorSigmaMin << "," << d.sensorSigmaMax << ","
+                          << d.motionRank << "," << d.motionInfoMin << ","
+                          << d.innovationRms << "," << d.innovationCovTrace << "," << d.nis << ","
+                          << d.traceSigmaAtt << "," << d.traceSigmaPos << "," << d.traceSigmaVel << ","
+                          << d.traceSigmaBias << "," << d.traceSigmaSensor << "," << d.rankRecovery << ","
+                          << appliedFeatureDist << ","
+                          << appliedMaxFeatures << ","
+                          << (abRankEma < 0.0 ? 0.0 : abRankEma) << ","
+                          << trackedPoolSize << "," << trackedBeforeRansac << "," << ransacBypassed << ","
+                          << trackLenMean << "," << trackLenMedian << ","
+                          << loggedEffectiveFloor << "," << loggedCtrlCycles << "\n";
             }
 
             if (displayFlag && !simvisFlag) {

@@ -76,6 +76,8 @@ void PointFeatureTracker::processImage(const Mat& image, const std::map<int, cv:
     }
     this->previousImage = equalisedImage;
 
+    lastTrackedCount = static_cast<int>(features.size());
+    lastRansacBypassed = (lastTrackedCount < 8);
     if (settings.ransacParams.maxIterations > 0) {
         StageTimer t("static ransac");
         const auto inlierFeatures = determineStaticWorldInliers(features, settings.ransacParams, settings.rng);

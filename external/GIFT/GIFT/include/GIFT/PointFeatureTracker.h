@@ -65,6 +65,8 @@ class PointFeatureTracker : public GIFeatureTracker {
         virtual void configure(const YAML::Node& node) override;
     };
     Settings settings;
+    int lastTrackedCount = 0;
+    bool lastRansacBypassed = false;
 
   public:
     // Initialisation and configuration
