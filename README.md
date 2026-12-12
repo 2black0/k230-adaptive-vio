@@ -1,24 +1,24 @@
-# SC-FBC
-## Self-Calibrating Feature Budgeting for Real-Time Visual-Inertial Odometry on Embedded RISC-V
+# PCFR
+## Percentile-Calibrated Feature Replenishment for Efficient Equivariant Visual-Inertial Odometry on Embedded RISC-V
 
 **Authors:** Ardy Seto Priambodo, Djoko Purwanto, and Ronny Mardiyanto from *Institut Teknologi Sepuluh Nopember (ITS)*; Kai-Yi Wong from *National Sun Yat-sen University (NSYSU)*.
 
 <p align="center">
   <img src="figures/k230.png" width="28%" alt="Kendryte K230 Setup" />
-  <img src="figures/visual-SC-FBC.png" width="46%" alt="SC-FBC Adaptation Behavior" />
-  <img src="figures/SC-FBC-trade-off.png" width="23%" alt="Accuracy vs Latency Trade-off" />
+  <img src="figures/visual-PCFR.png" width="46%" alt="PCFR Adaptation Behavior" />
+  <img src="figures/PCFR-trade-off.png" width="23%" alt="Accuracy vs Latency Trade-off" />
 </p>
 
-SC-FBC is a self-calibrating feature-budget controller for Visual-Inertial Odometry (VIO), evaluated natively on the Canaan Kendryte K230 with a 1.6 GHz XuanTie C908 RISC-V core. SC-FBC extends [EqVIO](https://github.com/pvangoor/eqvio) by switching the next-frame feature replenishment cap between 5 and 20 based on observations accepted by the filter.
+PCFR (Percentile-Calibrated Feature Replenishment) is a causal accepted-observation feedback controller for Equivariant Visual-Inertial Odometry (EqVIO), evaluated natively on the Canaan Kendryte K230 with a 1.6 GHz XuanTie C908 RISC-V core. PCFR extends [EqVIO](https://github.com/pvangoor/eqvio) by switching the next-frame feature replenishment trigger level between 5 and 20 based on observations accepted by the filter, without altering the EqVIO filter equations.
 
 **Features:**
-- **Online Threshold Self-Calibration:** Continuously tracks scene observation statistics ($\tau_k$) to trigger replenishments only when genuinely needed.
-- **Asymmetric Persistence Recovery ($H=5$):** Enforces multi-frame stabilization before lowering quotas, mitigating feature depletion in aggressive turns.
-- **Native Embedded RISC-V Support:** Runs on the K230; whole-board power is measured at the USB-C input.
-- **Lossless Real-Time Paced Replay:** 20 Hz timestamp-driven streaming reproduction faithfully evaluates edge latency deadlines.
-- **Broad Sensor Support:** Tested on monocular pinhole (EuRoC-MAV) and equidistant fisheye (TUM-VI) models without sequence-specific tuning.
+- **Online Observation-Supply Threshold Calibration:** Continuously calibrates $\tau_k = P_{40}(F_k)$ from recently accepted filter observations to trigger replenishment only when needed.
+- **Asymmetric Recovery Persistence ($H=5$):** Enforces multi-frame stabilization before lowering the replenishment trigger level, mitigating feature depletion in aggressive motion.
+- **Native Embedded RISC-V Support:** Runs single-threaded on the 1.6 GHz XuanTie C908 core with measured controller overhead of 0.959 $\mu$s/frame ($<0.007\%$ of frame time).
+- **Lossless 20 Hz Streaming Replay & Stress Testing:** Timestamp-paced 20 Hz streaming reproduction evaluates tail execution time, deadline exceedance, and co-running CPU stress headroom (20--29\% P95 reduction, 45--74\% fewer $>50$ ms exceedances).
+- **Multi-Dataset Generalization:** Evaluated without retuning on 11 EuRoC-MAV (pinhole), 6 TUM-VI Room (fisheye), 9 UZH-FPV sequences on the K230, and desktop full-resolution EqVIO.
 
-Under 20 Hz real-time streaming replay, SC-FBC achieves the **lowest mean ATE** among the evaluated pipelines (0.291 m on EuRoC-MAV, 0.511 m on TUM-VI) and reduces mean per-sequence P95 pipeline latency relative to Default EqVIO by **29.1% on EuRoC-MAV** and **15.2% on TUM-VI**.
+Under 20 Hz streaming replay, PCFR reduces mean per-sequence P95 pipeline execution time relative to Default EqVIO by **29.1% on EuRoC-MAV** (35.27 to 25.00 ms) and **15.2% on TUM-VI** (24.94 to 21.14 ms), lowers mean CPU occupancy by **9.3 and 4.4 percentage points**, and lowers mean SE(3) RMSE ATE from 0.318 to **0.291 m** on EuRoC-MAV and from 0.594 to **0.511 m** on TUM-VI with **0/17 divergences**, outperforming all tested static trigger levels (5--40), open-loop matched-duty gating, fixed thresholds ($\tau=4$--$10$), and tracked-count feedback.
 
 **Video Demonstration:**
 
@@ -26,26 +26,27 @@ Under 20 Hz real-time streaming replay, SC-FBC achieves the **lowest mean ATE** 
   <a href="figures/k230-video.mp4">
     <img src="figures/k230-video.gif" alt="Kendryte K230 Hardware Demonstration" width="85%" />
   </a>
-  <p><em>Real-time streaming replay on Kendryte K230 (click animation to play full video).</em></p>
+  <p><em>20 Hz streaming replay on Kendryte K230 (click animation to play full video).</em></p>
 </div>
 
 **Related Manuscript:**
-* **Self-Calibrating Feature Budgeting for Real-Time Visual-Inertial Odometry on Embedded RISC-V**, Ardy Seto Priambodo, Djoko Purwanto, Ronny Mardiyanto, Kai-Yi Wong.
+* **Percentile-Calibrated Feature Replenishment for Efficient Equivariant Visual-Inertial Odometry on Embedded RISC-V**, Ardy Seto Priambodo, Kai-Yi Wong, Djoko Purwanto, and Ronny Mardiyanto.
 
 ---
 
 ## 1. Structure
 
-- `src/`, `include/`, `libs/`, `external/`: EqVIO and SC-FBC source.
+- `src/`, `include/`, `libs/`, `external/`: EqVIO and PCFR source.
 - `configs/`, `intrinsics.yaml`: estimator and camera configurations.
 - `figures/`: hardware setup photo, performance plots, demo GIF, and video.
 - `scripts/`: build and EuRoC/TUM-VI run entrypoints; `scripts-old/` preserves legacy tools.
 - `other/`: LEVIO, LARVIO, and OpenVINS ports; each has its own README.
 - `results/<method>/<dataset>/<sequence>/`: manuscript results for EqVIO,
-  SC-FBC, LARVIO, OpenVINS, and LEVIO. Profiles and SC-FBC variants are nested
-  within each sequence; SC-FBC power notes are in `results/SC-FBC/Power/`.
+  PCFR, LARVIO, OpenVINS, and LEVIO. Profiles and PCFR variants are nested
+  within each sequence; power logs are in `results/PCFR/Power/`.
 - `results/manuscript/`: generated sequence metrics, dataset means, and source
   hashes exported from the archived run summaries.
+- `results/revision/`: controlled baseline sweeps (static 5--40, open-loop matched-duty, fixed $\tau=4$--$10$, tracked-count feedback), clamped/$u_k=0$ shortfall and sensitivity ablations, 4 s blur stress test, desktop full-resolution EqVIO, 9-sequence UZH-FPV, and K230 5$\times$ repeatability, overhead, and co-running CPU stress logs.
 
 ---
 
@@ -61,7 +62,7 @@ Under 20 Hz real-time streaming replay, SC-FBC achieves the **lowest mean ATE** 
 
 ---
 
-## 3. Build SC-FBC
+## 3. Build PCFR
 
 ### 3.1 Build on Host
 ```bash
@@ -103,7 +104,7 @@ for room in "${TUMVI_ROOMS[@]}"; do
 done
 ```
 
-Arm folders: `eqvio` → `EqVIO`, `hold-only` → `Auto-Hold`, `base-policy` → `Fixed-Threshold`, `sc-fbc` → `Dual-Loop`, `floor-only` → `SC-FBC`. Results are saved under `result/<target>/<arm>/{EuRoC-MAV/<sequence>,TUM-VI/<room>}/`. External-method build/run commands are in `other/{levio,larvio,openvins}/README.md`.
+Arm folders: `eqvio` → `EqVIO`, `hold-only` → `Auto-Hold`, `base-policy` → `Fixed-Threshold`, `sc-fbc` → `Dual-Loop`, `floor-only` → `PCFR`. Results are saved under `result/<target>/<arm>/{EuRoC-MAV/<sequence>,TUM-VI/<room>}/`. External-method build/run commands are in `other/{levio,larvio,openvins}/README.md`.
 
 ---
 
